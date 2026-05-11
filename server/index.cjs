@@ -46,9 +46,27 @@ let currentState = {
   status: null,
 }
 
+// 服务端每 15 秒主动 ping，检测死连接
+const PING_INTERVAL = 15000
+setInterval(() => {
+  for (const ws of clients) {
+    if (ws.isAlive === false) {
+      clients.delete(ws)
+      ws.terminate()
+      console.log(`[WS] 清理死连接，剩余: ${clients.size}`)
+      continue
+    }
+    ws.isAlive = false
+    ws.ping()
+  }
+}, PING_INTERVAL)
+
 wss.on('connection', (ws) => {
+  ws.isAlive = true
   clients.add(ws)
   console.log(`[WS] 新连接，当前连接数: ${clients.size}`)
+
+  ws.on('pong', () => { ws.isAlive = true })
 
   // 新客户端连入时同步当前状态
   if (currentState.playing && currentState.status) {
@@ -63,11 +81,10 @@ wss.on('connection', (ws) => {
     try {
       const msg = JSON.parse(data.toString())
       if (msg.type === 'ping') {
+        ws.isAlive = true
         ws.send(JSON.stringify({ type: 'pong' }))
       } else if (msg.type === 'ended') {
         console.log(`[WS] 视频播放结束: ${msg.status}`)
-        currentState.playing = false
-        currentState.status = null
       }
     } catch (e) {
       // 忽略

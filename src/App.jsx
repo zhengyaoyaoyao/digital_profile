@@ -1,26 +1,85 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import './App.css'
 
-// WebSocket 地址，开发时连本地后端
+// WebSocket 地址
 const WS_URL = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws`
 
-// 状态标签映射（和后端 VALID_STATUSES 对齐）
-const STATUS_LABELS = {
-  idle:      '打招呼',
-  detecting: '用户画像测绘',
-  drawing:   '绘画',
-  qa:        '问答',
-}
+// 所有状态对应的视频文件，页面加载时预加载到浏览器缓存
+const ALL_VIDEOS = ['idle.mp4', 'detecting.mp4', 'drawing.mp4', 'qa.mp4']
 
 function App() {
   const videoRef = useRef(null)
   const wsRef = useRef(null)
   const reconnectTimer = useRef(null)
+  const currentStatusRef = useRef(null) // 用 ref 跟踪当前状态，避免闭包问题
 
-  const [connStatus, setConnStatus] = useState('connecting') // connecting | connected | disconnected
+  const [connStatus, setConnStatus] = useState('connecting')
   const [currentVideo, setCurrentVideo] = useState(null)
-  const [currentState, setCurrentState] = useState(null)     // 当前状态枚举值
   const [idle, setIdle] = useState(true)
+  const [preloaded, setPreloaded] = useState(false)
+
+  // ── 页面加载时预加载所有视频 ─────────────────
+  useEffect(() => {
+    let loaded = 0
+    ALL_VIDEOS.forEach(name => {
+      const link = document.createElement('link')
+      link.rel = 'prefetch'
+      link.href = `/videos/${name}`
+      link.as = 'video'
+      link.onload = () => {
+        loaded++
+        if (loaded >= ALL_VIDEOS.length) {
+          setPreloaded(true)
+          console.log('[预加载] 所有视频预加载完成')
+        }
+      }
+      link.onerror = () => {
+        loaded++
+        console.warn(`[预加载] ${name} 预加载失败`)
+      }
+      document.head.appendChild(link)
+    })
+  }, [])
+
+  // ── 播放视频（用 useCallback 避免闭包问题）───
+  const playVideo = useCallback((filename, status = null) => {
+    // 前端也做去重：相同状态不重复设置 src
+    if (currentStatusRef.current === status) {
+      console.log(`[播放] 状态未变 ${status}，忽略`)
+      return
+    }
+
+    const url = `/videos/${filename}`
+    console.log(`[播放] ${url}, status=${status}`)
+
+    currentStatusRef.current = status
+    setCurrentVideo(filename)
+    setIdle(false)
+
+    const video = videoRef.current
+    if (video) {
+      video.src = url
+      video.loop = true
+      video.play().catch(e => {
+        console.error('[播放失败]', e)
+        video.muted = true
+        video.play().catch(e2 => console.error('[静音播放也失败]', e2))
+      })
+    }
+  }, [])
+
+  // ── 停止视频 ────────────────────────────────
+  const stopVideo = useCallback(() => {
+    console.log('[停止播放]')
+    const video = videoRef.current
+    if (video) {
+      video.pause()
+      video.src = ''
+    }
+    currentStatusRef.current = null
+    setCurrentVideo(null)
+    setIdle(true)
+  }, [])
 
   // ── WebSocket 连接 ──────────────────────────
   useEffect(() => {
@@ -36,18 +95,21 @@ function App() {
 
       ws.onclose = () => {
         setConnStatus('disconnected')
-        console.warn('[WS] 断开，3秒后重连')
-        reconnectTimer.current = setTimeout(connect, 3000)
+        console.warn('[WS] 断开，1秒后重连')
+        reconnectTimer.current = setTimeout(connect, 1000)
       }
 
-      ws.onerror = (e) => {
-        console.error('[WS] 错误:', e)
-      }
+      ws.onerror = () => {}
 
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data)
-          handleMessage(msg)
+          if (msg.type === 'pong') return
+          if (msg.action === 'play' && msg.video) {
+            playVideo(msg.video, msg.status)
+          } else if (msg.action === 'stop') {
+            stopVideo()
+          }
         } catch (e) {
           console.error('[WS] 消息解析失败:', e)
         }
@@ -60,77 +122,17 @@ function App() {
       clearTimeout(reconnectTimer.current)
       if (wsRef.current) wsRef.current.close()
     }
-  }, [])
+  }, [playVideo, stopVideo])
 
-  // ── 心跳保活 ────────────────────────────────
+  // ── 心跳保活（10秒一次，防止 frp 断连）─────
   useEffect(() => {
     const timer = setInterval(() => {
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ type: 'ping' }))
       }
-    }, 30000)
+    }, 10000)
     return () => clearInterval(timer)
   }, [])
-
-  // ── 处理后端推送的消息 ──────────────────────
-  function handleMessage(msg) {
-    console.log('[收到指令]', msg)
-
-    if (msg.type === 'pong') return
-
-    if (msg.action === 'play' && msg.video) {
-      playVideo(msg.video, msg.status)
-    } else if (msg.action === 'stop') {
-      stopVideo()
-    }
-  }
-
-  // ── 播放视频 ────────────────────────────────
-  function playVideo(filename, status = null) {
-    const url = `/videos/${filename}`
-    console.log(`[播放] ${url}, status=${status}`)
-
-    setCurrentVideo(filename)
-    setCurrentState(status)
-    setIdle(false)
-
-    const video = videoRef.current
-    if (video) {
-      video.src = url
-      video.loop = true  // 所有视频无限循环
-      video.play().catch(e => {
-        console.error('[播放失败]', e)
-        // 自动播放策略限制时静音重试
-        video.muted = true
-        video.play().catch(e2 => console.error('[静音播放也失败]', e2))
-      })
-    }
-  }
-
-  // ── 停止视频 ────────────────────────────────
-  function stopVideo() {
-    console.log('[停止播放]')
-    const video = videoRef.current
-    if (video) {
-      video.pause()
-      video.src = ''
-    }
-    setCurrentVideo(null)
-    setCurrentState(null)
-    setIdle(true)
-  }
-
-  // ── 视频播放结束 ────────────────────────────
-  function handleVideoEnded() {
-    console.log('[视频播放结束]')
-    // 通知后端
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'ended', status: currentState, video: currentVideo }))
-    }
-    setIdle(true)
-    setCurrentVideo(null)
-    setCurrentState(null)
-  }
 
   // ── 状态指示器 ─────────────────────────────
   const connColor = {
@@ -145,9 +147,6 @@ function App() {
     disconnected: '已断开',
   }[connStatus]
 
-  // 当前状态的中文标签
-  const stateLabel = currentState ? (STATUS_LABELS[currentState] || currentState) : null
-
   return (
     <div className="app">
       {/* 待机画面 */}
@@ -159,7 +158,9 @@ function App() {
             </svg>
           </div>
           <div className="idle-title">数字人待机中</div>
-          <div className="idle-subtitle">等待播放指令...</div>
+          <div className="idle-subtitle">
+            {preloaded ? '等待播放指令...' : '视频加载中...'}
+          </div>
         </div>
       )}
 
@@ -168,7 +169,7 @@ function App() {
         ref={videoRef}
         className="video-player"
         playsInline
-        onEnded={handleVideoEnded}
+        preload="auto"
       />
 
       {/* 连接状态（左下角） */}
